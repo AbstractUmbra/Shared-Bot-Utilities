@@ -7,12 +7,14 @@ file, You can obtain one at http://mozilla.org/MPL/2.0/.
 from __future__ import annotations
 
 import datetime
-import secrets
+import logging
 import traceback
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
+
+from .paste import OpenGistFile, create_gist
 
 if TYPE_CHECKING:
     from typing import Self
@@ -21,6 +23,8 @@ if TYPE_CHECKING:
     from utilities.context import Interaction
 
 __all__ = ("BaseModal", "BaseView", "ConfirmationView", "SelfDeleteView")
+
+LOGGER = logging.getLogger(__name__)
 
 
 class BaseModal(discord.ui.Modal):
@@ -90,16 +94,18 @@ class BaseView(discord.ui.View):
         trace = traceback.format_exception(exc_type, exc, tb)
         clean = "".join(trace)
         if len(clean) >= 2000:
-            password = secrets.token_urlsafe(16)
-            paste, __ = await interaction.client.create_paste(
-                title="Error from View",
-                contents=("Paste1", "py", clean),  # pyright: ignore[reportArgumentType]
-                password=password,
-            )
-            embed.description = (
-                f"Error was too long to send in a codeblock, so I have pasted it [here]({paste})."
-                f"\nThe password is `{password}`."
-            )
+            token = interaction.client.config.get("tokens", {}).get("paste")
+            if token:
+                paste = await create_gist(
+                    title="Error from View",
+                    files=[OpenGistFile("Paste1.py", clean)],
+                    session=interaction.client.session,
+                    api_token=token,
+                )
+                embed.description = f"Error was too long to send in a codeblock, so I have pasted it [here]({paste})."
+            else:
+                LOGGER.error("[UI] :: {Base} -> Error occurred: %s", clean)
+                embed.description = "I logged the error as there was no other means of showing it."
         else:
             embed.description = f"```py\n{clean}\n```"
 
