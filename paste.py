@@ -1,132 +1,72 @@
 from __future__ import annotations
 
 import datetime
-import secrets
-from typing import TYPE_CHECKING, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     import aiohttp
 
-API_BASE: str = "https://paste.myst.rs/api/v2"
-URL_BASE: str = "https://paste.myst.rs/{id}"
+    from ._types.paste import CreateGistRequest, CreateGistResponse, GistExpiryShorthand, GistFileType, GistVisibility
 
-__all__ = ("CreatePasteInput", "Paste")
+URL_BASE: str = "https://paste.abstractumbra.dev"
+API_BASE: str = f"{URL_BASE}/api"
 
-
-class CreatePasteInput(NamedTuple):
-    title: str
-    language: str
-    code: str
+__all__ = ("Gist", "OpenGistFile")
 
 
-class PasteMystRsPastie(TypedDict):
-    _id: str
-    title: str
-    language: str
-    code: str
+class OpenGistFile(NamedTuple):
+    filename: str
+    content: str
 
 
-class PasteMystRsPasteCreate(TypedDict):
-    title: str
-    expiresIn: str
-    isPrivate: bool
-    isPublic: bool
-    tags: str
-    pasties: list[PasteMystRsPastie]
+class Gist:
+    def __init__(self, response: CreateGistResponse, /) -> None:
+        self.id: str = response["id"]
+        self.url: str = response["html_url"]
+        self.expires: datetime.datetime | None = (
+            datetime.datetime.fromisoformat(response["expires_at"]) if response["expires_at"] else None
+        )
+
+    async def delete(self, *, session: aiohttp.ClientSession, api_token: str) -> None:
+        return await delete_gist(self.id, session=session, api_token=api_token)
 
 
-class PasteMystRsPasteCreateResponse(TypedDict):
-    ownerId: str
-    edits: list[str]  # unknown
-    deletesAt: int  # timestamp
-    isPublic: bool
-    expiresIn: str
-    stars: int
-    createdAt: int
-    isPrivate: bool
-    title: str
-    _id: str  # random
-    tags: list[str]
-    encrypted: bool
-    pasties: list[PasteMystRsPastie]
-
-
-def _clamp_time(when: datetime.datetime) -> str:
-    now = datetime.datetime.now(datetime.UTC)
-
-    diff = when - now
-    diff_secs = diff.total_seconds()
-
-    if diff_secs < 600:
-        ret = "1h"
-    elif 600 < diff_secs < 1200:
-        ret = "2h"
-    elif 1200 < diff_secs < 6000:
-        ret = "10h"
-    elif 6000 < diff_secs < 86400:
-        ret = "1d"
-    elif 86400 < diff_secs < 172800:
-        ret = "2d"
-    elif 172800 < diff_secs < 604800:
-        ret = "1w"
-    else:
-        ret = "1m"
-
-    return ret
-
-
-async def create_paste(
+async def create_gist(
     *,
-    title: str,
-    contents: list[CreatePasteInput],
-    password: str | None = None,  # ruff: ignore[unused-function-argument] # backport
-    tags: list[str] | None = None,
-    expiry: datetime.datetime | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    visibility: GistVisibility = "public",
+    files: list[OpenGistFile],
+    expiry: GistExpiryShorthand | datetime.datetime = "1hour",
     session: aiohttp.ClientSession,
     api_token: str,
-) -> Paste:
-    expiry_fmt = _clamp_time(expiry) if expiry else "never"
-    tags_fmt = ",".join(tags) if tags else ""
+) -> Gist:
+    resolved_files: GistFileType = {"files": {}}
+    for file in files:
+        resolved_files[file.filename] = {"content": file.content}
 
-    pasties: list[PasteMystRsPastie] = [
-        {
-            "_id": secrets.token_urlsafe(8),
-            "language": paste_obj[1],
-            "title": paste_obj[0],
-            "code": paste_obj[2],
-        }
-        for paste_obj in contents
-    ]
+    body: CreateGistRequest = {"files": resolved_files}
 
-    json: PasteMystRsPasteCreate = {
-        "title": title,
-        "expiresIn": expiry_fmt,
-        "isPrivate": False,
-        "isPublic": False,
-        "tags": tags_fmt,
-        "pasties": pasties,
-    }
+    if title:
+        body["title"] = title
+    if description:
+        body["description"] = description
+    if visibility:
+        body["visibility"] = visibility
 
-    async with session.post(f"{API_BASE}/paste", headers={"Authorization": api_token}, json=json) as resp:
-        data: PasteMystRsPasteCreateResponse = await resp.json()
+    if expiry:
+        if isinstance(expiry, datetime.datetime):
+            body["expires_at"] = expiry.replace(microsecond=0).isoformat()
+        else:
+            body["expire"] = expiry
 
-    expires = datetime.datetime.fromtimestamp(data["deletesAt"], datetime.UTC) if data["deletesAt"] else None
+    async with session.post(f"{API_BASE}/gists", headers={"Authorization": f"Bearer {api_token}"}, json=body) as resp:
+        response: CreateGistResponse = await resp.json()
+        print(response)
 
-    return Paste(data["_id"], expires)
+    return Gist(response)
 
 
-async def delete_paste(paste_id: str, *, session: aiohttp.ClientSession, api_token: str) -> None:
-    async with session.delete(f"{API_BASE}/paste/{paste_id}", headers={"Authorization": api_token}) as resp:
+async def delete_gist(gist_id: str, /, *, session: aiohttp.ClientSession, api_token: str) -> None:
+    async with session.delete(f"{API_BASE}/gists/{gist_id}", headers={"Authorization": f"Bearer {api_token}"}) as resp:
         resp.raise_for_status()
-
-
-class Paste(NamedTuple):
-    id: str
-    expires: datetime.datetime | None
-
-    @property
-    def url(self) -> str:
-        return URL_BASE.format(id=self.id)
-
-    async def delete(self, paste_id: str, *, session: aiohttp.ClientSession, api_token: str) -> None:
-        return await delete_paste(paste_id, session=session, api_token=api_token)
